@@ -154,6 +154,18 @@
         return true;
     }
 
+    function wrapFittedBanner(url) {
+        if (!isValidArtUrl(url)) return undefined;
+        // Wrap external fanart/posters into a 1536x640 (2.4:1) contain-fitted composite
+        // so unmodified BoxFit.cover hero banners never crop or enlarge artwork.
+        if (url.indexOf('wsrv.nl') !== -1 || url.indexOf('s4.anilist.co') !== -1) {
+            return url;
+        }
+        return 'https://wsrv.nl/?url=' + encodeURIComponent(url) +
+            '&w=1536&h=640&fit=contain&cbg=0b0b10&output=webp&q=88&default=' +
+            encodeURIComponent(url);
+    }
+
     function parseAniZip(az) {
         const result = {
             logoUrl: null,
@@ -286,7 +298,8 @@
             : undefined;
         const title = customTitle || pickTitle(media);
         const poster = (art && art.posterUrl) || pickPoster(media, null);
-        const banner = (art && art.bannerUrl) || media.bannerImage || poster;
+        const rawBanner = (art && art.bannerUrl) || media.bannerImage || poster;
+        const banner = wrapFittedBanner(rawBanner) || rawBanner;
         const logo = (art && art.logoUrl) || undefined;
 
         return new MultimediaItem({

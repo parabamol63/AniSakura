@@ -1,7 +1,7 @@
 {
   "packageName": "org.anisakura.skystream",
   "name": "AniSakura",
-  "version": 1,
+  "version": 2,
   "baseUrl": "https://anisakura.xyz",
   "description": "AniSakura Anime provider for SkyStream featuring official title logos on Home Hero Carousel & Details pages, widescreen fanart banners, crisp portrait posters, Top Anime Rankings, and multi-source episode thumbnails.",
   "authors": ["AniSakura"],
