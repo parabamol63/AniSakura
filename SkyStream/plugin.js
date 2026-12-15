@@ -418,7 +418,7 @@
 
         let hops = 0;
         const needEn = function () { return !isPngUrl(enLogo); };
-        const needAnyLogo = function () { return IS_JP_MODE ? (!jpLogo && !isPngUrl(enLogo)) : (!isPngUrl(enLogo) && !jpLogo); };
+        const needAnyLogo = function () { return IS_JP_MODE ? (!jpLogo && !isPngUrl(enLogo)) : !isPngUrl(enLogo); };
         while ((needEn() || needAnyLogo() || !bannerUrl) && hops < (maxHops || 3)) {
             hops++;
             const parentId = extractPrequelId(currentMedia);
@@ -449,7 +449,7 @@
             currentMedia = parentMedia;
         }
 
-        const logoUrl = IS_JP_MODE ? (jpLogo || enLogo) : (enLogo || jpLogo);
+        const logoUrl = IS_JP_MODE ? (jpLogo || enLogo) : enLogo;
         return {
             logoUrl: logoUrl,
             bannerUrl: bannerUrl,
@@ -557,6 +557,8 @@
         }
 
         // Batch 2: AniSakura art API & prequel ani.zip fallback (~1s)
+        const prequelArtUrls = [];
+        const prequelArtIds = [];
         if (secondaryUrls.length > 0) {
             const secResults = await batchGetJson(secondaryUrls);
             for (let k = 0; k < secondaryPlan.length; k++) {
@@ -576,25 +578,51 @@
                     }
                 } else if (entry.kind === 'prequelAz') {
                     const pAz = parseAniZip(raw);
-                    if (!slot.enLogoUrl && pAz.logoUrl) slot.enLogoUrl = pAz.logoUrl;
+                    if (pAz.logoUrl && (!slot.enLogoUrl || (isPngUrl(pAz.logoUrl) && !isPngUrl(slot.enLogoUrl)))) {
+                        slot.enLogoUrl = pAz.logoUrl;
+                    }
                     if (!slot.bannerUrl) slot.bannerUrl = pAz.fanartUrl || pAz.bannerUrl || null;
                     if (pAz.fanartUrl) slot.hasHdBanner = true;
+                    if ((!isPngUrl(slot.enLogoUrl) || !slot.hasHdBanner) &&
+                        raw.mappings &&
+                        (raw.mappings.thetvdb_id || raw.mappings.themoviedb_id)) {
+                        prequelArtIds.push(entry.id);
+                        prequelArtUrls.push(buildArtApiUrl(null, raw));
+                    }
                 }
             }
         }
 
-        // Determine if EN mode actually needs a2me.jp for any Trending item missing an English logo/banner
+        // Batch 2b: Fanart/TVDB clearlogo lookup for sequels inherited via prequel mappings
+        if (prequelArtUrls.length > 0) {
+            const pArtResults = await batchGetJson(prequelArtUrls);
+            for (let p = 0; p < prequelArtIds.length; p++) {
+                const raw = pArtResults[p];
+                const slot = artCache[prequelArtIds[p]];
+                if (!raw || !slot) continue;
+                const artLogo = raw.logo || raw.clearart || null;
+                if (artLogo && (!slot.enLogoUrl || (isPngUrl(artLogo) && !isPngUrl(slot.enLogoUrl)))) {
+                    slot.enLogoUrl = artLogo;
+                }
+                if (raw.background && !slot.hasHdBanner) {
+                    slot.bannerUrl = raw.background;
+                    slot.hasHdBanner = true;
+                }
+            }
+        }
+
+        // Determine if EN mode needs a2me.jp purely for missing widescreen OGP artwork (never Japanese logos)
         if (!anyNeedA2meFallback) {
             for (let i = 0; i < uniqueMedia.length; i++) {
                 const slot = artCache[uniqueMedia[i].id];
-                if (!isPngUrl(slot.enLogoUrl) || !slot.hasHdBanner) {
+                if (!slot.hasHdBanner) {
                     anyNeedA2meFallback = true;
                     break;
                 }
             }
         }
 
-        // Match against cached 449-item a2me.jp catalog (<1ms in-memory scan after initial load)
+        // Match against cached a2me.jp catalog (<1ms in-memory scan after initial load)
         if (anyNeedA2meFallback) {
             const catalog = a2meCatalogPromise ? await a2meCatalogPromise : await getA2meCatalog();
             const a2meSelected = [];
@@ -602,14 +630,16 @@
             for (let i = 0; i < uniqueMedia.length; i++) {
                 const m = uniqueMedia[i];
                 const slot = artCache[m.id];
-                if (!IS_JP_MODE && isPngUrl(slot.enLogoUrl) && slot.hasHdBanner) continue;
+                if (!IS_JP_MODE && slot.hasHdBanner) continue;
                 const post = pickBestA2mePost(catalog, m);
                 if (post && post.acf) {
-                    const logoId = Number(post.acf.logo_img) || 0;
+                    const logoId = IS_JP_MODE ? (Number(post.acf.logo_img) || 0) : 0;
                     const ogpId = Number(post.acf.ogp) || 0;
                     if (logoId > 0) a2meMediaIds.push(logoId);
                     if (ogpId > 0) a2meMediaIds.push(ogpId);
-                    a2meSelected.push({ id: m.id, logoId: logoId, ogpId: ogpId, mainColor: post.main_color });
+                    if (logoId > 0 || ogpId > 0) {
+                        a2meSelected.push({ id: m.id, logoId: logoId, ogpId: ogpId, mainColor: post.main_color });
+                    }
                 }
             }
             if (a2meMediaIds.length > 0) {
@@ -618,7 +648,7 @@
                     const sel = a2meSelected[a];
                     const slot = artCache[sel.id];
                     if (!slot) continue;
-                    if (sel.logoId && a2meUrlMap[sel.logoId]) {
+                    if (IS_JP_MODE && sel.logoId && a2meUrlMap[sel.logoId]) {
                         slot.jpLogoUrl = wrapContrastLogo(a2meUrlMap[sel.logoId], sel.mainColor);
                     }
                     if (sel.ogpId && a2meUrlMap[sel.ogpId]) slot.jpOgpUrl = a2meUrlMap[sel.ogpId];
@@ -626,13 +656,13 @@
             }
         }
 
-        // Finalize logoUrl & bannerUrl according to selected provider mode (en vs jp)
+        // Finalize logoUrl & bannerUrl strictly respecting selected provider mode (en vs jp)
         const allIds = Object.keys(artCache);
         for (let i = 0; i < allIds.length; i++) {
             const slot = artCache[allIds[i]];
             slot.logoUrl = IS_JP_MODE
                 ? (slot.jpLogoUrl || slot.enLogoUrl || null)
-                : (slot.enLogoUrl || slot.jpLogoUrl || null);
+                : (slot.enLogoUrl || null);
             if (!slot.hasHdBanner && slot.jpOgpUrl) {
                 slot.bannerUrl = slot.jpOgpUrl;
             }
@@ -671,8 +701,8 @@
                 }
             `;
 
-            // Overlap a2me.jp 5-page catalog fetch with AniList/ani.zip right from t=0
-            const a2mePromise = getA2meCatalog();
+            // Only fetch a2me.jp up-front in JP mode or if already cached in memory
+            const a2mePromise = (IS_JP_MODE || _a2meCatalog) ? getA2meCatalog() : Promise.resolve(null);
             const data = await gqlPost(query);
             if (!data) throw new Error('Failed to load AniList home feeds');
 
@@ -815,20 +845,28 @@
 
             const initialSiteArt = await fetchJsonGet(buildArtApiUrl(media, initialAz));
 
-            const enLogoExists = isPngUrl(initialSiteArt && (initialSiteArt.logo || initialSiteArt.clearart)) ||
-                isPngUrl(parseAniZip(initialAz).logoUrl);
-            const activeCatalog = catalog || ((!enLogoExists) ? await getA2meCatalog() : null);
+            const hasBannerAlready = !!(
+                (initialSiteArt && initialSiteArt.background) ||
+                parseAniZip(initialAz).fanartUrl
+            );
+            const activeCatalog = (IS_JP_MODE || !hasBannerAlready)
+                ? (catalog || await getA2meCatalog())
+                : null;
 
             const matchedA2me = activeCatalog ? pickBestA2mePost(activeCatalog, media) : null;
             let initialA2me = null;
             if (matchedA2me && matchedA2me.acf) {
-                const lId = Number(matchedA2me.acf.logo_img) || 0;
+                const lId = IS_JP_MODE ? (Number(matchedA2me.acf.logo_img) || 0) : 0;
                 const oId = Number(matchedA2me.acf.ogp) || 0;
-                const aMap = await resolveA2meMediaByIds([lId, oId]);
-                initialA2me = {
-                    logoUrl: lId && aMap[lId] ? wrapContrastLogo(aMap[lId], matchedA2me.main_color) : null,
-                    ogpUrl: oId ? aMap[oId] || null : null,
-                };
+                if (lId > 0 || oId > 0) {
+                    const aMap = await resolveA2meMediaByIds([lId, oId]);
+                    initialA2me = {
+                        logoUrl: (IS_JP_MODE && lId && aMap[lId])
+                            ? wrapContrastLogo(aMap[lId], matchedA2me.main_color)
+                            : null,
+                        ogpUrl: oId ? aMap[oId] || null : null,
+                    };
+                }
             }
 
             const resolvedArt = await resolveArtworkWithPrequelWalk(
