@@ -5,6 +5,8 @@
 
     const ANILIST_URL = 'https://graphql.anilist.co';
     const ANIZIP_URL = 'https://api.ani.zip/mappings?anilist_id=';
+    const A2ME_BASE = 'https://a2me.jp/wp-json/wp/v2';
+    const IS_JP_MODE = (typeof manifest !== 'undefined' && manifest && manifest.providerId === 'jp');
 
     const DEFAULT_HEADERS = {
         'Referer': MANIFEST_BASE + '/',
@@ -263,12 +265,109 @@
         return null;
     }
 
-    async function resolveArtworkWithPrequelWalk(media, initialAz, initialSiteArt, maxHops) {
+    function isPngUrl(u) {
+        return !!(u && typeof u === 'string' && u.toLowerCase().indexOf('.png') !== -1);
+    }
+
+    function cleanJaQuery(title) {
+        return String(title || '')
+            .replace(/\s*第\s*\d+\s*期.*$/u, '')
+            .replace(/\s*(?:Season|Part|Cour)\s*\d+.*$/i, '')
+            .replace(/[（(][^）)]*[）)]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function normalizeTitleKey(s) {
+        return cleanJaQuery(String(s || '').replace(/&amp;|&quot;|&#0?39;/g, ''))
+            .toLowerCase()
+            .replace(/[\s・:：!！?？「」『』〜～\-–—.,。、]/g, '');
+    }
+
+    function decodeBasicEntities(s) {
+        return String(s || '')
+            .replace(/&amp;/g, '&')
+            .replace(/&quot;/g, '"')
+            .replace(/&#0?39;/g, "'")
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>');
+    }
+
+    function pickBestA2mePost(posts, media) {
+        if (!Array.isArray(posts) || posts.length === 0) return null;
+        const candidates = [
+            media && media.title && media.title.native,
+            media && media.title && media.title.romaji,
+            media && media.title && media.title.english,
+        ].filter(Boolean).map(normalizeTitleKey).filter(Boolean);
+
+        let best = null;
+        let bestScore = -1;
+        for (let i = 0; i < posts.length; i++) {
+            const p = posts[i];
+            if (!p || !p.acf || (!p.acf.logo_img && !p.acf.ogp)) continue;
+            const postTitle = decodeBasicEntities((p.title && p.title.rendered) || '');
+            const pKey = normalizeTitleKey(postTitle);
+            let score = 0;
+            for (let c = 0; c < candidates.length; c++) {
+                const ck = candidates[c];
+                if (!ck || !pKey) continue;
+                if (pKey === ck) score = Math.max(score, 100);
+                else if (pKey.indexOf(ck) !== -1 || ck.indexOf(pKey) !== -1) score = Math.max(score, 70);
+            }
+            // Reject weak matches on short strings if query had no title overlap
+            if (score > bestScore) {
+                bestScore = score;
+                best = p;
+            }
+        }
+        return bestScore >= 70 ? best : (posts.length === 1 && posts[0] && posts[0].acf ? posts[0] : null);
+    }
+
+    function buildA2meSearchUrl(media) {
+        const rawTitle = (media && media.title && (media.title.native || media.title.romaji || media.title.english)) || '';
+        const cleaned = cleanJaQuery(rawTitle);
+        if (!cleaned) return null;
+        return A2ME_BASE + '/logo?search=' + encodeURIComponent(cleaned) + '&per_page=3';
+    }
+
+    async function resolveA2meMediaByIds(ids) {
+        const unique = [];
+        const seen = {};
+        for (let i = 0; i < ids.length; i++) {
+            const id = Number(ids[i]);
+            if (id > 0 && !seen[id]) {
+                seen[id] = true;
+                unique.push(id);
+            }
+        }
+        const map = {};
+        if (unique.length === 0) return map;
+        const CHUNK = 50;
+        const urls = [];
+        for (let i = 0; i < unique.length; i += CHUNK) {
+            urls.push(A2ME_BASE + '/media?include=' + unique.slice(i, i + CHUNK).join(',') + '&per_page=100');
+        }
+        const batches = await batchGetJson(urls);
+        for (let b = 0; b < batches.length; b++) {
+            const arr = batches[b];
+            if (!Array.isArray(arr)) continue;
+            for (let j = 0; j < arr.length; j++) {
+                const item = arr[j];
+                if (item && item.id && isValidArtUrl(item.source_url)) {
+                    map[item.id] = item.source_url;
+                }
+            }
+        }
+        return map;
+    }
+
+    async function resolveArtworkWithPrequelWalk(media, initialAz, initialSiteArt, initialA2me, maxHops) {
         const az = parseAniZip(initialAz);
         const siteLogo = initialSiteArt && (initialSiteArt.logo || initialSiteArt.clearart);
-        const isPngLogo = function (u) { return u && u.toLowerCase().indexOf('.png') !== -1; };
-        let logoUrl = isPngLogo(siteLogo) ? siteLogo : (isPngLogo(az.logoUrl) ? az.logoUrl : (siteLogo || az.logoUrl || null));
-        let bannerUrl = (initialSiteArt && initialSiteArt.background) || az.fanartUrl || media.bannerImage || az.bannerUrl || null;
+        let enLogo = isPngUrl(siteLogo) ? siteLogo : (isPngUrl(az.logoUrl) ? az.logoUrl : (siteLogo || az.logoUrl || null));
+        let jpLogo = (initialA2me && initialA2me.logoUrl) || null;
+        let bannerUrl = (initialSiteArt && initialSiteArt.background) || az.fanartUrl || media.bannerImage || az.bannerUrl || (initialA2me && initialA2me.ogpUrl) || null;
         const epMap = az.episodes;
 
         let currentMedia = media;
@@ -276,28 +375,30 @@
         visited[media.id] = true;
 
         let hops = 0;
-        while ((!isPngLogo(logoUrl) || !bannerUrl) && hops < (maxHops || 3)) {
+        const needEn = function () { return !isPngUrl(enLogo); };
+        const needAnyLogo = function () { return IS_JP_MODE ? (!jpLogo && !isPngUrl(enLogo)) : (!isPngUrl(enLogo) && !jpLogo); };
+        while ((needEn() || needAnyLogo() || !bannerUrl) && hops < (maxHops || 3)) {
             hops++;
             const parentId = extractPrequelId(currentMedia);
             if (!parentId || visited[parentId]) break;
             visited[parentId] = true;
 
-            const gqlQ = `query { Media(id: ${parentId}, type: ANIME) { id format seasonYear title { english romaji } bannerImage relations { edges { relationType node { id type } } } } }`;
+            const gqlQ = `query { Media(id: ${parentId}, type: ANIME) { id format seasonYear title { english romaji native } bannerImage relations { edges { relationType node { id type } } } } }`;
             const [parentData, pAzRaw] = await Promise.all([
                 gqlPost(gqlQ),
                 fetchJsonGet(ANIZIP_URL + parentId),
             ]);
             const parentMedia = parentData && parentData.Media;
             const pAz = parseAniZip(pAzRaw);
-            const pArt = (!isPngLogo(pAz.logoUrl) || !pAz.fanartUrl)
+            const pArt = (!isPngUrl(pAz.logoUrl) || !pAz.fanartUrl)
                 ? await fetchJsonGet(buildArtApiUrl(parentMedia || { id: parentId }, pAzRaw))
                 : null;
 
             const pSiteLogo = pArt && (pArt.logo || pArt.clearart);
-            if (!isPngLogo(logoUrl)) {
-                if (isPngLogo(pSiteLogo)) logoUrl = pSiteLogo;
-                else if (isPngLogo(pAz.logoUrl)) logoUrl = pAz.logoUrl;
-                else if (!logoUrl) logoUrl = pSiteLogo || pAz.logoUrl || null;
+            if (!isPngUrl(enLogo)) {
+                if (isPngUrl(pSiteLogo)) enLogo = pSiteLogo;
+                else if (isPngUrl(pAz.logoUrl)) enLogo = pAz.logoUrl;
+                else if (!enLogo) enLogo = pSiteLogo || pAz.logoUrl || null;
             }
             if (!bannerUrl) {
                 bannerUrl = (pArt && pArt.background) || pAz.fanartUrl || (parentMedia && parentMedia.bannerImage) || pAz.bannerUrl || null;
@@ -306,6 +407,7 @@
             currentMedia = parentMedia;
         }
 
+        const logoUrl = IS_JP_MODE ? (jpLogo || enLogo) : (enLogo || jpLogo);
         return {
             logoUrl: logoUrl,
             bannerUrl: bannerUrl,
@@ -387,12 +489,16 @@
             let logoUrl = az.logoUrl;
             let bannerUrl = az.fanartUrl || m.bannerImage || az.bannerUrl || null;
             artCache[m.id] = {
+                enLogoUrl: logoUrl,
+                jpLogoUrl: null,
+                jpOgpUrl: null,
                 logoUrl: logoUrl,
                 bannerUrl: bannerUrl,
+                hasHdBanner: !!az.fanartUrl,
                 posterUrl: pickPoster(m, az),
             };
 
-            const needsPngLogo = !logoUrl || logoUrl.toLowerCase().indexOf('.png') === -1;
+            const needsPngLogo = !isPngUrl(logoUrl);
             const needsArtBanner = !az.fanartUrl;
             if (needsPngLogo || needsArtBanner) {
                 const artApiUrl = buildArtApiUrl(m, azRaw);
@@ -406,9 +512,19 @@
                     secondaryUrls.push(ANIZIP_URL + prequelId);
                 }
             }
+            // Query a2me.jp for Japanese PNG logos: all targets in JP mode, or missing-logo/banner items in EN mode
+            if (IS_JP_MODE || needsPngLogo || needsArtBanner) {
+                const a2meUrl = buildA2meSearchUrl(m);
+                if (a2meUrl) {
+                    secondaryPlan.push({ id: m.id, media: m, kind: 'a2me', idx: secondaryUrls.length });
+                    secondaryUrls.push(a2meUrl);
+                }
+            }
         }
 
-        // Batch 2: AniSakura art API (Fanart.tv HD PNGs & 1080p backgrounds) & prequel fallback
+        // Batch 2: AniSakura art API, prequel ani.zip, and a2me.jp Japanese logo searches
+        const a2meSelected = [];
+        const a2meMediaIds = [];
         if (secondaryUrls.length > 0) {
             const secResults = await batchGetJson(secondaryUrls);
             for (let k = 0; k < secondaryPlan.length; k++) {
@@ -419,15 +535,52 @@
 
                 if (entry.kind === 'siteArt') {
                     const artLogo = raw.logo || raw.clearart || null;
-                    if (artLogo && (!slot.logoUrl || (artLogo.toLowerCase().indexOf('.png') !== -1 && slot.logoUrl.toLowerCase().indexOf('.png') === -1))) {
-                        slot.logoUrl = artLogo;
+                    if (artLogo && (!slot.enLogoUrl || (isPngUrl(artLogo) && !isPngUrl(slot.enLogoUrl)))) {
+                        slot.enLogoUrl = artLogo;
                     }
-                    if (raw.background) slot.bannerUrl = raw.background;
+                    if (raw.background) {
+                        slot.bannerUrl = raw.background;
+                        slot.hasHdBanner = true;
+                    }
                 } else if (entry.kind === 'prequelAz') {
                     const pAz = parseAniZip(raw);
-                    if (!slot.logoUrl && pAz.logoUrl) slot.logoUrl = pAz.logoUrl;
+                    if (!slot.enLogoUrl && pAz.logoUrl) slot.enLogoUrl = pAz.logoUrl;
                     if (!slot.bannerUrl) slot.bannerUrl = pAz.fanartUrl || pAz.bannerUrl || null;
+                    if (pAz.fanartUrl) slot.hasHdBanner = true;
+                } else if (entry.kind === 'a2me') {
+                    const post = pickBestA2mePost(raw, entry.media);
+                    if (post && post.acf) {
+                        const logoId = Number(post.acf.logo_img) || 0;
+                        const ogpId = Number(post.acf.ogp) || 0;
+                        if (logoId > 0) a2meMediaIds.push(logoId);
+                        if (ogpId > 0) a2meMediaIds.push(ogpId);
+                        a2meSelected.push({ id: entry.id, logoId: logoId, ogpId: ogpId });
+                    }
                 }
+            }
+        }
+
+        // Batch 3: Resolve all a2me.jp attachment URLs in one request
+        if (a2meMediaIds.length > 0) {
+            const a2meUrlMap = await resolveA2meMediaByIds(a2meMediaIds);
+            for (let a = 0; a < a2meSelected.length; a++) {
+                const sel = a2meSelected[a];
+                const slot = artCache[sel.id];
+                if (!slot) continue;
+                if (sel.logoId && a2meUrlMap[sel.logoId]) slot.jpLogoUrl = a2meUrlMap[sel.logoId];
+                if (sel.ogpId && a2meUrlMap[sel.ogpId]) slot.jpOgpUrl = a2meUrlMap[sel.ogpId];
+            }
+        }
+
+        // Finalize logoUrl & bannerUrl according to selected provider mode (en vs jp)
+        const allIds = Object.keys(artCache);
+        for (let i = 0; i < allIds.length; i++) {
+            const slot = artCache[allIds[i]];
+            slot.logoUrl = IS_JP_MODE
+                ? (slot.jpLogoUrl || slot.enLogoUrl || null)
+                : (slot.enLogoUrl || slot.jpLogoUrl || null);
+            if (!slot.hasHdBanner && slot.jpOgpUrl) {
+                slot.bannerUrl = slot.jpOgpUrl;
             }
         }
 
@@ -596,12 +749,29 @@
             const media = data && data.Media;
             if (!media) throw new Error('Anime not found on AniList: ' + mediaId);
 
-            const initialSiteArt = await fetchJsonGet(buildArtApiUrl(media, initialAz));
+            const a2meSearchUrl = buildA2meSearchUrl(media);
+            const [initialSiteArt, a2mePosts] = await Promise.all([
+                fetchJsonGet(buildArtApiUrl(media, initialAz)),
+                a2meSearchUrl ? fetchJsonGet(a2meSearchUrl) : Promise.resolve(null),
+            ]);
+
+            const matchedA2me = pickBestA2mePost(a2mePosts, media);
+            let initialA2me = null;
+            if (matchedA2me && matchedA2me.acf) {
+                const lId = Number(matchedA2me.acf.logo_img) || 0;
+                const oId = Number(matchedA2me.acf.ogp) || 0;
+                const aMap = await resolveA2meMediaByIds([lId, oId]);
+                initialA2me = {
+                    logoUrl: lId ? aMap[lId] || null : null,
+                    ogpUrl: oId ? aMap[oId] || null : null,
+                };
+            }
 
             const resolvedArt = await resolveArtworkWithPrequelWalk(
                 media,
                 initialAz,
                 initialSiteArt,
+                initialA2me,
                 3
             );
 

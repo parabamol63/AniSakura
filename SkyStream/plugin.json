@@ -1,12 +1,22 @@
 {
   "packageName": "org.anisakura.skystream",
   "name": "AniSakura",
-  "version": 3,
+  "version": 4,
   "baseUrl": "https://anisakura.xyz",
-  "description": "AniSakura Anime provider for SkyStream featuring official title logos on Home Hero Carousel & Details pages, widescreen fanart banners, crisp portrait posters, Top Anime Rankings, and multi-source episode thumbnails.",
+  "description": "AniSakura Anime provider for SkyStream with English (Fanart.tv/TVDB) and Japanese (a2me.jp) official PNG title logos, full-1080p contain-fitted banners, Top Anime Rankings, and episode thumbnails.",
   "authors": ["AniSakura"],
-  "languages": ["en"],
+  "languages": ["en", "ja"],
   "categories": ["Anime"],
   "iconUrl": "https://raw.githubusercontent.com/parabamol63/AniSakura/master/AniSakura/icon.png",
-  "status": 1
+  "status": 1,
+  "providers": [
+    {
+      "id": "en",
+      "name": "AniSakura (English Logos)"
+    },
+    {
+      "id": "jp",
+      "name": "AniSakura (Japanese Logos)"
+    }
+  ]
 }
