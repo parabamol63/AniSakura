@@ -5,6 +5,9 @@
 
     const ANILIST_URL = 'https://graphql.anilist.co';
     const ANIZIP_URL = 'https://api.ani.zip/mappings?anilist_id=';
+    const TVMAZE_SEARCH_URL = 'https://api.tvmaze.com/singlesearch/shows?q=';
+    const WIKIMEDIA_API_URL = 'https://commons.wikimedia.org/w/api.php';
+    const CUSTOM_LOGOS_URL = 'https://raw.githubusercontent.com/parabamol63/AniSakura/master/SkyStream/custom_logos.json';
     const A2ME_BASE = 'https://a2me.jp/wp-json/wp/v2';
     const IS_JP_MODE = (typeof manifest !== 'undefined' && manifest && manifest.providerId === 'jp');
 
@@ -14,6 +17,8 @@
     const HOME_CACHE_TTL_MS = 10 * 60 * 1000;
     let _a2meCatalog = null;
     let _a2meCatalogPromise = null;
+    let _customLogosCache = null;
+    let _customLogosPromise = null;
     const _a2meMediaUrlCache = {};
 
     const DEFAULT_HEADERS = {
@@ -306,6 +311,146 @@
         return url;
     }
 
+    async function getCustomLogos() {
+        if (_customLogosCache) return _customLogosCache;
+        if (_customLogosPromise) return _customLogosPromise;
+        _customLogosPromise = (async function () {
+            try {
+                const raw = await fetchJsonGet(CUSTOM_LOGOS_URL);
+                if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+                    _customLogosCache = raw;
+                    return raw;
+                }
+            } catch (e) {}
+            _customLogosCache = {};
+            return _customLogosCache;
+        })();
+        return _customLogosPromise;
+    }
+
+    function pickCustomLogo(map, media, isJp) {
+        if (!map || !media) return null;
+        const candidates = [String(media.id)];
+        if (media.title) {
+            if (media.title.english) candidates.push(String(media.title.english).trim().toLowerCase());
+            if (media.title.romaji) candidates.push(String(media.title.romaji).trim().toLowerCase());
+        }
+        for (let i = 0; i < candidates.length; i++) {
+            const entry = map[candidates[i]];
+            if (!entry) continue;
+            if (typeof entry === 'string' && isValidArtUrl(entry)) return entry;
+            if (typeof entry === 'object') {
+                const picked = isJp ? (entry.jp || entry.en) : (entry.en || null);
+                if (isValidArtUrl(picked)) return picked;
+            }
+        }
+        return null;
+    }
+
+    async function fetchTextGet(url) {
+        try {
+            const res = await http_get(url, { 'Accept': '*/*' });
+            if (!res) return '';
+            return typeof res === 'string' ? res : (res.body || '');
+        } catch (e) {
+            return '';
+        }
+    }
+
+    async function findTvdbViaTvMaze(media) {
+        if (!media || !media.title) return null;
+        const queries = [media.title.english, media.title.romaji].filter(Boolean);
+        const expectedYear = Number(media.seasonYear) || 0;
+        for (let i = 0; i < queries.length; i++) {
+            const q = String(queries[i]).replace(/\s*(?:Season|Part|Cour)\s*\d+.*$/i, '').trim();
+            if (!q) continue;
+            const show = await fetchJsonGet(TVMAZE_SEARCH_URL + encodeURIComponent(q));
+            if (!show || !show.externals || !show.externals.thetvdb) continue;
+            const isAnim = show.type === 'Animation' ||
+                (Array.isArray(show.genres) && show.genres.some(function (g) {
+                    return /anime|animation/i.test(String(g));
+                }));
+            if (!isAnim) continue;
+            if (expectedYear > 0 && show.premiered) {
+                const showYear = parseInt(String(show.premiered).slice(0, 4), 10) || 0;
+                if (showYear > 0 && Math.abs(showYear - expectedYear) > 1) continue;
+            }
+            return Number(show.externals.thetvdb);
+        }
+        return null;
+    }
+
+    function looksLikeDarkMonochromeSvg(svgText) {
+        if (!svgText || svgText.indexOf('<svg') === -1) return false;
+        const hexMatches = svgText.match(/#[0-9a-fA-F]{3,6}/g) || [];
+        for (let i = 0; i < hexMatches.length; i++) {
+            const h = hexMatches[i].toLowerCase();
+            if (h !== '#000' && h !== '#000000' && h !== '#111' && h !== '#111111') {
+                return false;
+            }
+        }
+        if (/rgb\(\s*[1-9]\d*/i.test(svgText)) return false;
+        return true;
+    }
+
+    async function findWikimediaLogo(media) {
+        if (!media || !media.title) return null;
+        const rawTitle = media.title.english || media.title.romaji || '';
+        const clean = cleanJaQuery(rawTitle);
+        if (!clean || clean.length < 3) return null;
+        const key = normalizeTitleKey(clean);
+        const searchUrl = WIKIMEDIA_API_URL +
+            '?action=query&list=search&srnamespace=6&srlimit=6&format=json&srsearch=' +
+            encodeURIComponent(clean + ' logo');
+        const sr = await fetchJsonGet(searchUrl);
+        const hits = sr && sr.query && Array.isArray(sr.query.search) ? sr.query.search : [];
+        if (hits.length === 0) return null;
+
+        let bestTitle = null;
+        let bestScore = -1;
+        for (let i = 0; i < hits.length; i++) {
+            const h = hits[i];
+            if (!h || !h.title) continue;
+            const tLower = String(h.title).toLowerCase();
+            if (!/\.(png|svg)$/i.test(tLower)) continue;
+            if (tLower.indexOf('logo') === -1) continue;
+            const normHit = normalizeTitleKey(String(h.title).replace(/^File:/i, '').replace(/\.(png|svg)$/i, ''));
+            if (normHit.indexOf(key) === -1) continue;
+            let score = 50;
+            if (tLower.indexOf('(english)') !== -1 || tLower.indexOf('english') !== -1) score += 25;
+            if (tLower.indexOf('manga') !== -1 || tLower.indexOf('novel') !== -1) score -= 20;
+            if (tLower.endsWith('.png')) score += 5;
+            if (score > bestScore) {
+                bestScore = score;
+                bestTitle = h.title;
+            }
+        }
+        if (!bestTitle || bestScore < 40) return null;
+
+        const infoUrl = WIKIMEDIA_API_URL +
+            '?action=query&prop=imageinfo&iiprop=url|mime&iiurlwidth=1000&format=json&titles=' +
+            encodeURIComponent(bestTitle);
+        const info = await fetchJsonGet(infoUrl);
+        const pages = info && info.query && info.query.pages ? info.query.pages : null;
+        if (!pages) return null;
+        const pageKeys = Object.keys(pages);
+        for (let p = 0; p < pageKeys.length; p++) {
+            const pg = pages[pageKeys[p]];
+            const ii = pg && Array.isArray(pg.imageinfo) ? pg.imageinfo[0] : null;
+            if (!ii) continue;
+            const imgUrl = ii.thumburl || ii.url;
+            if (!isValidArtUrl(imgUrl)) continue;
+            if (ii.mime === 'image/svg+xml' && ii.url) {
+                const svgBody = await fetchTextGet(ii.url);
+                if (looksLikeDarkMonochromeSvg(svgBody)) {
+                    return wrapContrastLogo(imgUrl, [42]);
+                }
+            }
+            return imgUrl;
+        }
+        return null;
+    }
+
     async function getA2meCatalog() {
         if (_a2meCatalog) return _a2meCatalog;
         if (_a2meCatalogPromise) return _a2meCatalogPromise;
@@ -450,7 +595,37 @@
             currentMedia = parentMedia;
         }
 
-        const logoUrl = IS_JP_MODE ? (jpLogo || enLogo) : enLogo;
+        const customMap = await getCustomLogos();
+        const customOverride = pickCustomLogo(customMap, media, IS_JP_MODE);
+        if (customOverride) {
+            return {
+                logoUrl: customOverride,
+                bannerUrl: bannerUrl,
+                posterUrl: pickPoster(media, az),
+                episodes: epMap,
+            };
+        }
+
+        if (!isPngUrl(enLogo)) {
+            const hasTvdb = !!(initialAz && initialAz.mappings && (initialAz.mappings.thetvdb_id || initialAz.mappings.themoviedb_id));
+            if (!hasTvdb) {
+                const tvmTvdb = await findTvdbViaTvMaze(media);
+                if (tvmTvdb) {
+                    const tvmArt = await fetchJsonGet(MANIFEST_BASE + '/api/art?tvdb=' + tvmTvdb);
+                    const tLogo = tvmArt && (tvmArt.logo || tvmArt.clearart);
+                    if (isPngUrl(tLogo)) enLogo = tLogo;
+                    if (!bannerUrl && tvmArt && tvmArt.background) bannerUrl = tvmArt.background;
+                }
+            }
+        }
+
+        if (!IS_JP_MODE && !isPngUrl(enLogo)) {
+            const wikiLogo = await findWikimediaLogo(media);
+            if (wikiLogo) enLogo = wikiLogo;
+        }
+
+        // In English mode, use English logos first; fall back to Japanese ONLY when no English logo exists.
+        const logoUrl = IS_JP_MODE ? (jpLogo || enLogo) : (enLogo || jpLogo);
         return {
             logoUrl: logoUrl,
             bannerUrl: bannerUrl,
@@ -519,21 +694,29 @@
 
         // Batch 1: ani.zip mappings for Trending Hero Carousel items (~1s)
         const azUrls = uniqueMedia.map(function (m) { return ANIZIP_URL + m.id; });
-        const azResults = await batchGetJson(azUrls);
+        const [customMap, azResults] = await Promise.all([
+            getCustomLogos(),
+            batchGetJson(azUrls),
+        ]);
 
         const secondaryUrls = [];
         const secondaryPlan = [];
+        const missingIdsTargets = [];
         let anyNeedA2meFallback = IS_JP_MODE;
 
         for (let i = 0; i < uniqueMedia.length; i++) {
             const m = uniqueMedia[i];
             const azRaw = azResults[i];
             const az = parseAniZip(azRaw);
-            let logoUrl = az.logoUrl;
+            const customEn = pickCustomLogo(customMap, m, false);
+            const customJp = pickCustomLogo(customMap, m, true);
+            let logoUrl = customEn || az.logoUrl;
             let bannerUrl = az.fanartUrl || m.bannerImage || az.bannerUrl || null;
             artCache[m.id] = {
+                customEnUrl: customEn,
+                customJpUrl: customJp,
                 enLogoUrl: logoUrl,
-                jpLogoUrl: null,
+                jpLogoUrl: customJp || null,
                 jpOgpUrl: null,
                 logoUrl: logoUrl,
                 bannerUrl: bannerUrl,
@@ -546,10 +729,13 @@
             const needsArtBanner = !az.fanartUrl;
             // Always check anisakura.xyz/api/art when external TVDB/TMDB IDs exist so
             // Fanart.tv English clearlogos take priority over ani.zip TVDB logos.
-            if (hasExternalIds || needsPngLogo || needsArtBanner) {
+            if (!customEn && (hasExternalIds || needsPngLogo || needsArtBanner)) {
                 const artApiUrl = buildArtApiUrl(m, azRaw);
                 secondaryPlan.push({ id: m.id, kind: 'siteArt', idx: secondaryUrls.length });
                 secondaryUrls.push(artApiUrl);
+            }
+            if (!hasExternalIds && needsPngLogo) {
+                missingIdsTargets.push(m);
             }
             if (!logoUrl || !bannerUrl) {
                 const prequelId = extractPrequelId(m);
@@ -616,11 +802,41 @@
             }
         }
 
-        // Determine if EN mode needs a2me.jp purely for missing widescreen OGP artwork (never Japanese logos)
+        // Batch 2c: Recover missing TVDB IDs via TVMaze + Fanart.tv / Wikimedia Commons
+        if (missingIdsTargets.length > 0) {
+            await Promise.all(missingIdsTargets.map(async function (m) {
+                const slot = artCache[m.id];
+                if (!slot || isPngUrl(slot.enLogoUrl)) return;
+                const tvmTvdb = await findTvdbViaTvMaze(m);
+                if (tvmTvdb) {
+                    const art = await fetchJsonGet(MANIFEST_BASE + '/api/art?tvdb=' + tvmTvdb);
+                    const artLogo = art && (art.logo || art.clearart);
+                    if (artLogo && isPngUrl(artLogo)) slot.enLogoUrl = artLogo;
+                    if (art && art.background && !slot.hasHdBanner) {
+                        slot.bannerUrl = art.background;
+                        slot.hasHdBanner = true;
+                    }
+                }
+                if (!isPngUrl(slot.enLogoUrl)) {
+                    const wikiLogo = await findWikimediaLogo(m);
+                    if (wikiLogo) slot.enLogoUrl = wikiLogo;
+                }
+            }));
+        }
+
+        // Last EN pass: check Wikimedia Commons for any remaining item missing an EN PNG logo
+        await Promise.all(uniqueMedia.map(async function (m) {
+            const slot = artCache[m.id];
+            if (!slot || isPngUrl(slot.enLogoUrl)) return;
+            const wikiLogo = await findWikimediaLogo(m);
+            if (wikiLogo) slot.enLogoUrl = wikiLogo;
+        }));
+
+        // Determine if EN mode needs a2me.jp (for missing EN logos or missing widescreen OGP banners)
         if (!anyNeedA2meFallback) {
             for (let i = 0; i < uniqueMedia.length; i++) {
                 const slot = artCache[uniqueMedia[i].id];
-                if (!slot.hasHdBanner) {
+                if (!isPngUrl(slot.enLogoUrl) || !slot.hasHdBanner) {
                     anyNeedA2meFallback = true;
                     break;
                 }
@@ -635,10 +851,11 @@
             for (let i = 0; i < uniqueMedia.length; i++) {
                 const m = uniqueMedia[i];
                 const slot = artCache[m.id];
-                if (!IS_JP_MODE && slot.hasHdBanner) continue;
+                const needEnJpFallback = !isPngUrl(slot.enLogoUrl);
+                if (!IS_JP_MODE && !needEnJpFallback && slot.hasHdBanner) continue;
                 const post = pickBestA2mePost(catalog, m);
                 if (post && post.acf) {
-                    const logoId = IS_JP_MODE ? (Number(post.acf.logo_img) || 0) : 0;
+                    const logoId = (IS_JP_MODE || needEnJpFallback) ? (Number(post.acf.logo_img) || 0) : 0;
                     const ogpId = Number(post.acf.ogp) || 0;
                     if (logoId > 0) a2meMediaIds.push(logoId);
                     if (ogpId > 0) a2meMediaIds.push(ogpId);
@@ -653,7 +870,7 @@
                     const sel = a2meSelected[a];
                     const slot = artCache[sel.id];
                     if (!slot) continue;
-                    if (IS_JP_MODE && sel.logoId && a2meUrlMap[sel.logoId]) {
+                    if (sel.logoId && a2meUrlMap[sel.logoId]) {
                         slot.jpLogoUrl = wrapContrastLogo(a2meUrlMap[sel.logoId], sel.mainColor);
                     }
                     if (sel.ogpId && a2meUrlMap[sel.ogpId]) slot.jpOgpUrl = a2meUrlMap[sel.ogpId];
@@ -661,13 +878,13 @@
             }
         }
 
-        // Finalize logoUrl & bannerUrl strictly respecting selected provider mode (en vs jp)
+        // Finalize logoUrl & bannerUrl: custom first -> EN (or JP in JP mode) -> JP fallback ONLY if EN missing
         const allIds = Object.keys(artCache);
         for (let i = 0; i < allIds.length; i++) {
             const slot = artCache[allIds[i]];
             slot.logoUrl = IS_JP_MODE
-                ? (slot.jpLogoUrl || slot.enLogoUrl || null)
-                : (slot.enLogoUrl || null);
+                ? (slot.customJpUrl || slot.jpLogoUrl || slot.enLogoUrl || null)
+                : (slot.customEnUrl || slot.enLogoUrl || slot.jpLogoUrl || null);
             if (!slot.hasHdBanner && slot.jpOgpUrl) {
                 slot.bannerUrl = slot.jpOgpUrl;
             }
@@ -854,19 +1071,23 @@
                 (initialSiteArt && initialSiteArt.background) ||
                 parseAniZip(initialAz).fanartUrl
             );
-            const activeCatalog = (IS_JP_MODE || !hasBannerAlready)
+            const hasEnLogoAlready = !!(
+                isPngUrl(initialSiteArt && (initialSiteArt.logo || initialSiteArt.clearart)) ||
+                isPngUrl(parseAniZip(initialAz).logoUrl)
+            );
+            const activeCatalog = (IS_JP_MODE || !hasBannerAlready || !hasEnLogoAlready)
                 ? (catalog || await getA2meCatalog())
                 : null;
 
             const matchedA2me = activeCatalog ? pickBestA2mePost(activeCatalog, media) : null;
             let initialA2me = null;
             if (matchedA2me && matchedA2me.acf) {
-                const lId = IS_JP_MODE ? (Number(matchedA2me.acf.logo_img) || 0) : 0;
+                const lId = Number(matchedA2me.acf.logo_img) || 0;
                 const oId = Number(matchedA2me.acf.ogp) || 0;
                 if (lId > 0 || oId > 0) {
                     const aMap = await resolveA2meMediaByIds([lId, oId]);
                     initialA2me = {
-                        logoUrl: (IS_JP_MODE && lId && aMap[lId])
+                        logoUrl: (lId && aMap[lId])
                             ? wrapContrastLogo(aMap[lId], matchedA2me.main_color)
                             : null,
                         ogpUrl: oId ? aMap[oId] || null : null,
