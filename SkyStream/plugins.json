@@ -2,14 +2,14 @@
   {
     "packageName": "org.anisakura.skystream",
     "name": "AniSakura",
-    "version": 5,
+    "version": 6,
     "status": 1,
     "url": "https://raw.githubusercontent.com/parabamol63/AniSakura/master/SkyStream/AniSakura.sky",
     "iconUrl": "https://raw.githubusercontent.com/parabamol63/AniSakura/master/AniSakura/icon.png",
     "authors": [
       "AniSakura"
     ],
-    "description": "AniSakura Anime provider for official SkyStream: fast cached loading, switchable English & Japanese (a2me.jp) PNG title logos with dark-logo contrast fix, 1080p contain-fitted banners, Top Anime Rankings, and episode thumbnails.",
+    "description": "AniSakura Anime provider for official SkyStream: full-bleed 1080p banners (no right-edge bars), fast cached loading, switchable English & Japanese (a2me.jp) PNG logos with dark-logo inversion, Top Anime Rankings, and episode thumbnails.",
     "categories": [
       "Anime"
     ],
@@ -17,7 +17,7 @@
       "en",
       "ja"
     ],
-    "fileSize": 10958,
+    "fileSize": 10864,
     "providers": [
       {
         "id": "en",

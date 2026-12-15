@@ -170,15 +170,9 @@
 
     function wrapFittedBanner(url) {
         if (!isValidArtUrl(url)) return undefined;
-        // Wrap external fanart/posters into a 2560x1080 (2.37:1) contain-fitted composite
-        // preserving full 1080p native detail (no downscale) so BoxFit.cover hero banners
-        // display the entire artwork sharply without cropping.
-        if (url.indexOf('wsrv.nl') !== -1 || url.indexOf('s4.anilist.co') !== -1) {
-            return url;
-        }
-        return 'https://wsrv.nl/?url=' + encodeURIComponent(url) +
-            '&w=2560&h=1080&fit=contain&cbg=0b0b10&output=webp&q=95&default=' +
-            encodeURIComponent(url);
+        // Pass native widescreen 16:9+ artwork edge-to-edge without solid letterbox
+        // sidebars so DetailsDesktopHero (Alignment.centerRight) has no vertical black edge.
+        return url;
     }
 
     function buildArtApiUrl(media, azRaw) {
