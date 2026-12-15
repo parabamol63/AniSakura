@@ -8,6 +8,14 @@
     const A2ME_BASE = 'https://a2me.jp/wp-json/wp/v2';
     const IS_JP_MODE = (typeof manifest !== 'undefined' && manifest && manifest.providerId === 'jp');
 
+    // Session-level in-memory caches so repeat Home/Details loads are near-instant
+    let _homeCacheData = null;
+    let _homeCacheTime = 0;
+    const HOME_CACHE_TTL_MS = 10 * 60 * 1000;
+    let _a2meCatalog = null;
+    let _a2meCatalogPromise = null;
+    const _a2meMediaUrlCache = {};
+
     const DEFAULT_HEADERS = {
         'Referer': MANIFEST_BASE + '/',
         'Origin': MANIFEST_BASE,
@@ -293,6 +301,48 @@
             .replace(/&gt;/g, '>');
     }
 
+    function wrapContrastLogo(url, mainColors) {
+        if (!isValidArtUrl(url)) return url;
+        // a2me.jp taxonomy term 42 marks pure black logos; invert black ink to white
+        // on dark backgrounds while keeping full alpha transparency.
+        if (Array.isArray(mainColors) && mainColors.indexOf(42) !== -1 && url.indexOf('wsrv.nl') === -1) {
+            return 'https://wsrv.nl/?url=' + encodeURIComponent(url) +
+                '&filt=negate&output=webp&q=95&default=' + encodeURIComponent(url);
+        }
+        return url;
+    }
+
+    async function getA2meCatalog() {
+        if (_a2meCatalog) return _a2meCatalog;
+        if (_a2meCatalogPromise) return _a2meCatalogPromise;
+        _a2meCatalogPromise = (async function () {
+            try {
+                const pageUrls = [1, 2, 3, 4, 5].map(function (p) {
+                    return A2ME_BASE + '/logo?per_page=100&page=' + p + '&_fields=id,title,acf,main_color';
+                });
+                const pages = await batchGetJson(pageUrls);
+                const list = [];
+                for (let i = 0; i < pages.length; i++) {
+                    const arr = pages[i];
+                    if (!Array.isArray(arr)) continue;
+                    for (let j = 0; j < arr.length; j++) {
+                        const p = arr[j];
+                        if (!p || !p.acf || (!p.acf.logo_img && !p.acf.ogp)) continue;
+                        p._normTitle = normalizeTitleKey(decodeBasicEntities((p.title && p.title.rendered) || ''));
+                        if (p._normTitle) list.push(p);
+                    }
+                }
+                if (list.length > 0) _a2meCatalog = list;
+                return list;
+            } catch (e) {
+                return [];
+            } finally {
+                _a2meCatalogPromise = null;
+            }
+        })();
+        return _a2meCatalogPromise;
+    }
+
     function pickBestA2mePost(posts, media) {
         if (!Array.isArray(posts) || posts.length === 0) return null;
         const candidates = [
@@ -300,66 +350,64 @@
             media && media.title && media.title.romaji,
             media && media.title && media.title.english,
         ].filter(Boolean).map(normalizeTitleKey).filter(Boolean);
+        if (candidates.length === 0) return null;
 
         let best = null;
         let bestScore = -1;
         for (let i = 0; i < posts.length; i++) {
             const p = posts[i];
             if (!p || !p.acf || (!p.acf.logo_img && !p.acf.ogp)) continue;
-            const postTitle = decodeBasicEntities((p.title && p.title.rendered) || '');
-            const pKey = normalizeTitleKey(postTitle);
+            const pKey = p._normTitle || normalizeTitleKey(decodeBasicEntities((p.title && p.title.rendered) || ''));
+            if (!pKey) continue;
             let score = 0;
             for (let c = 0; c < candidates.length; c++) {
                 const ck = candidates[c];
-                if (!ck || !pKey) continue;
-                if (pKey === ck) score = Math.max(score, 100);
-                else if (pKey.indexOf(ck) !== -1 || ck.indexOf(pKey) !== -1) score = Math.max(score, 70);
+                if (!ck) continue;
+                if (pKey === ck) {
+                    score = 100;
+                    break;
+                }
+                if (Math.min(pKey.length, ck.length) >= 4 && (pKey.indexOf(ck) !== -1 || ck.indexOf(pKey) !== -1)) {
+                    score = Math.max(score, 70 + Math.min(20, Math.round((Math.min(pKey.length, ck.length) / Math.max(pKey.length, ck.length)) * 20)));
+                }
             }
-            // Reject weak matches on short strings if query had no title overlap
             if (score > bestScore) {
                 bestScore = score;
                 best = p;
             }
         }
-        return bestScore >= 70 ? best : (posts.length === 1 && posts[0] && posts[0].acf ? posts[0] : null);
-    }
-
-    function buildA2meSearchUrl(media) {
-        const rawTitle = (media && media.title && (media.title.native || media.title.romaji || media.title.english)) || '';
-        const cleaned = cleanJaQuery(rawTitle);
-        if (!cleaned) return null;
-        return A2ME_BASE + '/logo?search=' + encodeURIComponent(cleaned) + '&per_page=3';
+        return bestScore >= 70 ? best : null;
     }
 
     async function resolveA2meMediaByIds(ids) {
-        const unique = [];
+        const missing = [];
         const seen = {};
         for (let i = 0; i < ids.length; i++) {
             const id = Number(ids[i]);
-            if (id > 0 && !seen[id]) {
+            if (id > 0 && !seen[id] && !_a2meMediaUrlCache[id]) {
                 seen[id] = true;
-                unique.push(id);
+                missing.push(id);
             }
         }
-        const map = {};
-        if (unique.length === 0) return map;
-        const CHUNK = 50;
-        const urls = [];
-        for (let i = 0; i < unique.length; i += CHUNK) {
-            urls.push(A2ME_BASE + '/media?include=' + unique.slice(i, i + CHUNK).join(',') + '&per_page=100');
-        }
-        const batches = await batchGetJson(urls);
-        for (let b = 0; b < batches.length; b++) {
-            const arr = batches[b];
-            if (!Array.isArray(arr)) continue;
-            for (let j = 0; j < arr.length; j++) {
-                const item = arr[j];
-                if (item && item.id && isValidArtUrl(item.source_url)) {
-                    map[item.id] = item.source_url;
+        if (missing.length > 0) {
+            const CHUNK = 50;
+            const urls = [];
+            for (let i = 0; i < missing.length; i += CHUNK) {
+                urls.push(A2ME_BASE + '/media?include=' + missing.slice(i, i + CHUNK).join(',') + '&per_page=100&_fields=id,source_url');
+            }
+            const batches = await batchGetJson(urls);
+            for (let b = 0; b < batches.length; b++) {
+                const arr = batches[b];
+                if (!Array.isArray(arr)) continue;
+                for (let j = 0; j < arr.length; j++) {
+                    const item = arr[j];
+                    if (item && item.id && isValidArtUrl(item.source_url)) {
+                        _a2meMediaUrlCache[item.id] = item.source_url;
+                    }
                 }
             }
         }
-        return map;
+        return _a2meMediaUrlCache;
     }
 
     async function resolveArtworkWithPrequelWalk(media, initialAz, initialSiteArt, initialA2me, maxHops) {
@@ -459,14 +507,13 @@
             .replace(/\n/g, ' ');
     }
 
-    async function enrichHomeLists(trendingList, topRankingsList) {
+    async function enrichHomeLists(trendingList, topRankingsList, a2meCatalogPromise) {
         const artCache = {};
-        const targets = []
-            .concat((trendingList || []).slice(0, 10))
-            .concat((topRankingsList || []).slice(0, 20));
-
+        // Only Trending Now feeds the Home Hero Carousel (where logos & wide banners appear);
+        // grid cards in lower rows render portrait posters directly from AniList in <1s.
         const uniqueMedia = [];
         const seen = {};
+        const targets = (trendingList || []).slice(0, 10);
         for (let i = 0; i < targets.length; i++) {
             const m = targets[i];
             if (m && m.id && !seen[m.id]) {
@@ -475,12 +522,13 @@
             }
         }
 
-        // Batch 1: ani.zip mappings for Trending & Top Rankings
+        // Batch 1: ani.zip mappings for Trending Hero Carousel items (~1s)
         const azUrls = uniqueMedia.map(function (m) { return ANIZIP_URL + m.id; });
         const azResults = await batchGetJson(azUrls);
 
         const secondaryUrls = [];
         const secondaryPlan = [];
+        let anyNeedA2meFallback = IS_JP_MODE;
 
         for (let i = 0; i < uniqueMedia.length; i++) {
             const m = uniqueMedia[i];
@@ -512,19 +560,9 @@
                     secondaryUrls.push(ANIZIP_URL + prequelId);
                 }
             }
-            // Query a2me.jp for Japanese PNG logos: all targets in JP mode, or missing-logo/banner items in EN mode
-            if (IS_JP_MODE || needsPngLogo || needsArtBanner) {
-                const a2meUrl = buildA2meSearchUrl(m);
-                if (a2meUrl) {
-                    secondaryPlan.push({ id: m.id, media: m, kind: 'a2me', idx: secondaryUrls.length });
-                    secondaryUrls.push(a2meUrl);
-                }
-            }
         }
 
-        // Batch 2: AniSakura art API, prequel ani.zip, and a2me.jp Japanese logo searches
-        const a2meSelected = [];
-        const a2meMediaIds = [];
+        // Batch 2: AniSakura art API & prequel ani.zip fallback (~1s)
         if (secondaryUrls.length > 0) {
             const secResults = await batchGetJson(secondaryUrls);
             for (let k = 0; k < secondaryPlan.length; k++) {
@@ -547,28 +585,50 @@
                     if (!slot.enLogoUrl && pAz.logoUrl) slot.enLogoUrl = pAz.logoUrl;
                     if (!slot.bannerUrl) slot.bannerUrl = pAz.fanartUrl || pAz.bannerUrl || null;
                     if (pAz.fanartUrl) slot.hasHdBanner = true;
-                } else if (entry.kind === 'a2me') {
-                    const post = pickBestA2mePost(raw, entry.media);
-                    if (post && post.acf) {
-                        const logoId = Number(post.acf.logo_img) || 0;
-                        const ogpId = Number(post.acf.ogp) || 0;
-                        if (logoId > 0) a2meMediaIds.push(logoId);
-                        if (ogpId > 0) a2meMediaIds.push(ogpId);
-                        a2meSelected.push({ id: entry.id, logoId: logoId, ogpId: ogpId });
-                    }
                 }
             }
         }
 
-        // Batch 3: Resolve all a2me.jp attachment URLs in one request
-        if (a2meMediaIds.length > 0) {
-            const a2meUrlMap = await resolveA2meMediaByIds(a2meMediaIds);
-            for (let a = 0; a < a2meSelected.length; a++) {
-                const sel = a2meSelected[a];
-                const slot = artCache[sel.id];
-                if (!slot) continue;
-                if (sel.logoId && a2meUrlMap[sel.logoId]) slot.jpLogoUrl = a2meUrlMap[sel.logoId];
-                if (sel.ogpId && a2meUrlMap[sel.ogpId]) slot.jpOgpUrl = a2meUrlMap[sel.ogpId];
+        // Determine if EN mode actually needs a2me.jp for any Trending item missing an English logo/banner
+        if (!anyNeedA2meFallback) {
+            for (let i = 0; i < uniqueMedia.length; i++) {
+                const slot = artCache[uniqueMedia[i].id];
+                if (!isPngUrl(slot.enLogoUrl) || !slot.hasHdBanner) {
+                    anyNeedA2meFallback = true;
+                    break;
+                }
+            }
+        }
+
+        // Match against cached 449-item a2me.jp catalog (<1ms in-memory scan after initial load)
+        if (anyNeedA2meFallback) {
+            const catalog = a2meCatalogPromise ? await a2meCatalogPromise : await getA2meCatalog();
+            const a2meSelected = [];
+            const a2meMediaIds = [];
+            for (let i = 0; i < uniqueMedia.length; i++) {
+                const m = uniqueMedia[i];
+                const slot = artCache[m.id];
+                if (!IS_JP_MODE && isPngUrl(slot.enLogoUrl) && slot.hasHdBanner) continue;
+                const post = pickBestA2mePost(catalog, m);
+                if (post && post.acf) {
+                    const logoId = Number(post.acf.logo_img) || 0;
+                    const ogpId = Number(post.acf.ogp) || 0;
+                    if (logoId > 0) a2meMediaIds.push(logoId);
+                    if (ogpId > 0) a2meMediaIds.push(ogpId);
+                    a2meSelected.push({ id: m.id, logoId: logoId, ogpId: ogpId, mainColor: post.main_color });
+                }
+            }
+            if (a2meMediaIds.length > 0) {
+                const a2meUrlMap = await resolveA2meMediaByIds(a2meMediaIds);
+                for (let a = 0; a < a2meSelected.length; a++) {
+                    const sel = a2meSelected[a];
+                    const slot = artCache[sel.id];
+                    if (!slot) continue;
+                    if (sel.logoId && a2meUrlMap[sel.logoId]) {
+                        slot.jpLogoUrl = wrapContrastLogo(a2meUrlMap[sel.logoId], sel.mainColor);
+                    }
+                    if (sel.ogpId && a2meUrlMap[sel.ogpId]) slot.jpOgpUrl = a2meUrlMap[sel.ogpId];
+                }
             }
         }
 
@@ -589,6 +649,11 @@
 
     async function getHome(cb) {
         try {
+            if (_homeCacheData && (Date.now() - _homeCacheTime) < HOME_CACHE_TTL_MS) {
+                if (typeof cb === 'function') cb({ success: true, data: _homeCacheData });
+                return { success: true, data: _homeCacheData };
+            }
+
             const query = `
                 query {
                     trending: Page(page: 1, perPage: 10) {
@@ -612,6 +677,8 @@
                 }
             `;
 
+            // Overlap a2me.jp 5-page catalog fetch with AniList/ani.zip right from t=0
+            const a2mePromise = getA2meCatalog();
             const data = await gqlPost(query);
             if (!data) throw new Error('Failed to load AniList home feeds');
 
@@ -622,7 +689,7 @@
             const moviesList = (data.movies && data.movies.media) || [];
             const upcomingList = (data.upcoming && data.upcoming.media) || [];
 
-            const artCache = await enrichHomeLists(trendingList, topRankingsList);
+            const artCache = await enrichHomeLists(trendingList, topRankingsList, a2mePromise);
 
             const home = {};
             if (trendingList.length > 0) {
@@ -656,6 +723,8 @@
                 });
             }
 
+            _homeCacheData = home;
+            _homeCacheTime = Date.now();
             if (typeof cb === 'function') cb({ success: true, data: home });
             return { success: true, data: home };
         } catch (e) {
@@ -741,28 +810,29 @@
                 }
             `;
 
-            const [data, initialAz] = await Promise.all([
+            const [data, initialAz, catalog] = await Promise.all([
                 gqlPost(gql),
                 fetchJsonGet(ANIZIP_URL + mediaId),
+                (IS_JP_MODE || _a2meCatalog) ? getA2meCatalog() : Promise.resolve(null),
             ]);
 
             const media = data && data.Media;
             if (!media) throw new Error('Anime not found on AniList: ' + mediaId);
 
-            const a2meSearchUrl = buildA2meSearchUrl(media);
-            const [initialSiteArt, a2mePosts] = await Promise.all([
-                fetchJsonGet(buildArtApiUrl(media, initialAz)),
-                a2meSearchUrl ? fetchJsonGet(a2meSearchUrl) : Promise.resolve(null),
-            ]);
+            const initialSiteArt = await fetchJsonGet(buildArtApiUrl(media, initialAz));
 
-            const matchedA2me = pickBestA2mePost(a2mePosts, media);
+            const enLogoExists = isPngUrl(initialSiteArt && (initialSiteArt.logo || initialSiteArt.clearart)) ||
+                isPngUrl(parseAniZip(initialAz).logoUrl);
+            const activeCatalog = catalog || ((!enLogoExists) ? await getA2meCatalog() : null);
+
+            const matchedA2me = activeCatalog ? pickBestA2mePost(activeCatalog, media) : null;
             let initialA2me = null;
             if (matchedA2me && matchedA2me.acf) {
                 const lId = Number(matchedA2me.acf.logo_img) || 0;
                 const oId = Number(matchedA2me.acf.ogp) || 0;
                 const aMap = await resolveA2meMediaByIds([lId, oId]);
                 initialA2me = {
-                    logoUrl: lId ? aMap[lId] || null : null,
+                    logoUrl: lId && aMap[lId] ? wrapContrastLogo(aMap[lId], matchedA2me.main_color) : null,
                     ogpUrl: oId ? aMap[oId] || null : null,
                 };
             }
