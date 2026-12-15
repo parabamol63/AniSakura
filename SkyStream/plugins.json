@@ -2,7 +2,7 @@
   {
     "packageName": "org.anisakura.skystream",
     "name": "AniSakura",
-    "version": 7,
+    "version": 8,
     "status": 1,
     "url": "https://raw.githubusercontent.com/parabamol63/AniSakura/master/SkyStream/AniSakura.sky",
     "iconUrl": "https://raw.githubusercontent.com/parabamol63/AniSakura/master/AniSakura/icon.png",
@@ -17,7 +17,7 @@
       "en",
       "ja"
     ],
-    "fileSize": 11150,
+    "fileSize": 11336,
     "providers": [
       {
         "id": "en",

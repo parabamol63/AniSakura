@@ -432,12 +432,13 @@
             ]);
             const parentMedia = parentData && parentData.Media;
             const pAz = parseAniZip(pAzRaw);
-            const pArt = (!isPngUrl(pAz.logoUrl) || !pAz.fanartUrl)
+            const pHasIds = !!(pAzRaw && pAzRaw.mappings && (pAzRaw.mappings.thetvdb_id || pAzRaw.mappings.themoviedb_id));
+            const pArt = (pHasIds || !isPngUrl(pAz.logoUrl) || !pAz.fanartUrl)
                 ? await fetchJsonGet(buildArtApiUrl(parentMedia || { id: parentId }, pAzRaw))
                 : null;
 
             const pSiteLogo = pArt && (pArt.logo || pArt.clearart);
-            if (!isPngUrl(enLogo)) {
+            if (!enLogo || (isPngUrl(pSiteLogo) && String(enLogo).indexOf('assets.fanart.tv') === -1)) {
                 if (isPngUrl(pSiteLogo)) enLogo = pSiteLogo;
                 else if (isPngUrl(pAz.logoUrl)) enLogo = pAz.logoUrl;
                 else if (!enLogo) enLogo = pSiteLogo || pAz.logoUrl || null;
@@ -540,9 +541,12 @@
                 posterUrl: pickPoster(m, az),
             };
 
+            const hasExternalIds = !!(azRaw && azRaw.mappings && (azRaw.mappings.thetvdb_id || azRaw.mappings.themoviedb_id));
             const needsPngLogo = !isPngUrl(logoUrl);
             const needsArtBanner = !az.fanartUrl;
-            if (needsPngLogo || needsArtBanner) {
+            // Always check anisakura.xyz/api/art when external TVDB/TMDB IDs exist so
+            // Fanart.tv English clearlogos take priority over ani.zip TVDB logos.
+            if (hasExternalIds || needsPngLogo || needsArtBanner) {
                 const artApiUrl = buildArtApiUrl(m, azRaw);
                 secondaryPlan.push({ id: m.id, kind: 'siteArt', idx: secondaryUrls.length });
                 secondaryUrls.push(artApiUrl);
@@ -569,7 +573,7 @@
 
                 if (entry.kind === 'siteArt') {
                     const artLogo = raw.logo || raw.clearart || null;
-                    if (artLogo && (!slot.enLogoUrl || (isPngUrl(artLogo) && !isPngUrl(slot.enLogoUrl)))) {
+                    if (artLogo && (!slot.enLogoUrl || isPngUrl(artLogo) || !isPngUrl(slot.enLogoUrl))) {
                         slot.enLogoUrl = artLogo;
                     }
                     if (raw.background) {
@@ -583,7 +587,8 @@
                     }
                     if (!slot.bannerUrl) slot.bannerUrl = pAz.fanartUrl || pAz.bannerUrl || null;
                     if (pAz.fanartUrl) slot.hasHdBanner = true;
-                    if ((!isPngUrl(slot.enLogoUrl) || !slot.hasHdBanner) &&
+                    const hasFanartLogo = !!(slot.enLogoUrl && String(slot.enLogoUrl).indexOf('assets.fanart.tv') !== -1);
+                    if ((!hasFanartLogo || !slot.hasHdBanner) &&
                         raw.mappings &&
                         (raw.mappings.thetvdb_id || raw.mappings.themoviedb_id)) {
                         prequelArtIds.push(entry.id);
@@ -601,7 +606,7 @@
                 const slot = artCache[prequelArtIds[p]];
                 if (!raw || !slot) continue;
                 const artLogo = raw.logo || raw.clearart || null;
-                if (artLogo && (!slot.enLogoUrl || (isPngUrl(artLogo) && !isPngUrl(slot.enLogoUrl)))) {
+                if (artLogo && (!slot.enLogoUrl || isPngUrl(artLogo) || !isPngUrl(slot.enLogoUrl))) {
                     slot.enLogoUrl = artLogo;
                 }
                 if (raw.background && !slot.hasHdBanner) {
