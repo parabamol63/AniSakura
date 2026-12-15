@@ -1,0 +1,11 @@
+{
+  "name": "AniSakura (SkyStream Native)",
+  "id": "org.anisakura.skystream.repo",
+  "packageName": "org.anisakura.skystream.repo",
+  "description": "Native SkyStream (.sky) Anime repository for AniSakura with Home Hero Carousel logos, 16:9 widescreen banners, Top Anime Rankings, and episode thumbnails.",
+  "iconUrl": "https://raw.githubusercontent.com/parabamol63/AniSakura/master/AniSakura/icon.png",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/parabamol63/AniSakura/master/SkyStream/plugins.json"
+  ]
+}

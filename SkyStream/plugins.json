@@ -1,0 +1,21 @@
+[
+  {
+    "packageName": "org.anisakura.skystream",
+    "name": "AniSakura",
+    "version": 1,
+    "status": 1,
+    "url": "https://raw.githubusercontent.com/parabamol63/AniSakura/master/SkyStream/AniSakura.sky",
+    "iconUrl": "https://raw.githubusercontent.com/parabamol63/AniSakura/master/AniSakura/icon.png",
+    "authors": [
+      "AniSakura"
+    ],
+    "description": "AniSakura Anime provider for official SkyStream: Home Hero Carousel & Details official PNG logos, 16:9 widescreen banners, crisp portrait posters, Top Anime Rankings, and multi-source episode thumbnails.",
+    "categories": [
+      "Anime"
+    ],
+    "languages": [
+      "en"
+    ],
+    "fileSize": 7472
+  }
+]
