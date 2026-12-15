@@ -54,6 +54,10 @@
 
     function pickPoster(media, azArt) {
         const cov = (media && media.coverImage) || {};
+        const isSequel = !!extractPrequelId(media);
+        // TVDB posters are 680x1000 (50% higher resolution than AniList 460x653 covers);
+        // for sequels keep AniList season key visual so Season 2/3 art stays season-specific.
+        if (!isSequel && azArt && azArt.poster) return azArt.poster;
         return cov.extraLarge || cov.large || (azArt && azArt.poster) || (azArt && azArt.fanart) || (media && media.bannerImage) || '';
     }
 
@@ -156,14 +160,35 @@
 
     function wrapFittedBanner(url) {
         if (!isValidArtUrl(url)) return undefined;
-        // Wrap external fanart/posters into a 1536x640 (2.4:1) contain-fitted composite
-        // so unmodified BoxFit.cover hero banners never crop or enlarge artwork.
+        // Wrap external fanart/posters into a 2560x1080 (2.37:1) contain-fitted composite
+        // preserving full 1080p native detail (no downscale) so BoxFit.cover hero banners
+        // display the entire artwork sharply without cropping.
         if (url.indexOf('wsrv.nl') !== -1 || url.indexOf('s4.anilist.co') !== -1) {
             return url;
         }
         return 'https://wsrv.nl/?url=' + encodeURIComponent(url) +
-            '&w=1536&h=640&fit=contain&cbg=0b0b10&output=webp&q=88&default=' +
+            '&w=2560&h=1080&fit=contain&cbg=0b0b10&output=webp&q=95&default=' +
             encodeURIComponent(url);
+    }
+
+    function buildArtApiUrl(media, azRaw) {
+        const mappings = azRaw && azRaw.mappings;
+        const tvdbId = mappings && mappings.thetvdb_id;
+        const tmdbId = mappings && mappings.themoviedb_id;
+        const isMovie = media && media.format === 'MOVIE';
+        if (isMovie && tmdbId) {
+            return MANIFEST_BASE + '/api/art?tmdb=' + encodeURIComponent(String(tmdbId)) + '&movie=1';
+        }
+        if (tvdbId && Number(tvdbId) > 0) {
+            return MANIFEST_BASE + '/api/art?tvdb=' + tvdbId;
+        }
+        const title = pickTitle(media);
+        const alt = media && media.title && media.title.romaji;
+        const parts = ['title=' + encodeURIComponent(title)];
+        if (alt && alt !== title) parts.push('alt=' + encodeURIComponent(alt));
+        if (media && media.seasonYear) parts.push('year=' + media.seasonYear);
+        if (isMovie) parts.push('movie=1');
+        return MANIFEST_BASE + '/api/art?' + parts.join('&');
     }
 
     function parseAniZip(az) {
@@ -240,8 +265,10 @@
 
     async function resolveArtworkWithPrequelWalk(media, initialAz, initialSiteArt, maxHops) {
         const az = parseAniZip(initialAz);
-        let logoUrl = az.logoUrl || (initialSiteArt && (initialSiteArt.logo || initialSiteArt.clearart)) || null;
-        let bannerUrl = az.fanartUrl || (initialSiteArt && initialSiteArt.background) || media.bannerImage || az.bannerUrl || null;
+        const siteLogo = initialSiteArt && (initialSiteArt.logo || initialSiteArt.clearart);
+        const isPngLogo = function (u) { return u && u.toLowerCase().indexOf('.png') !== -1; };
+        let logoUrl = isPngLogo(siteLogo) ? siteLogo : (isPngLogo(az.logoUrl) ? az.logoUrl : (siteLogo || az.logoUrl || null));
+        let bannerUrl = (initialSiteArt && initialSiteArt.background) || az.fanartUrl || media.bannerImage || az.bannerUrl || null;
         const epMap = az.episodes;
 
         let currentMedia = media;
@@ -249,30 +276,31 @@
         visited[media.id] = true;
 
         let hops = 0;
-        while ((!logoUrl || !bannerUrl) && hops < (maxHops || 3)) {
+        while ((!isPngLogo(logoUrl) || !bannerUrl) && hops < (maxHops || 3)) {
             hops++;
             const parentId = extractPrequelId(currentMedia);
             if (!parentId || visited[parentId]) break;
             visited[parentId] = true;
 
-            const gqlQ = `query { Media(id: ${parentId}, type: ANIME) { id title { english romaji } bannerImage relations { edges { relationType node { id type } } } } }`;
-            const urls = [
-                ANIZIP_URL + parentId,
-                MANIFEST_BASE + '/api/art?anilistId=' + parentId,
-            ];
-            const [parentData, batch] = await Promise.all([
+            const gqlQ = `query { Media(id: ${parentId}, type: ANIME) { id format seasonYear title { english romaji } bannerImage relations { edges { relationType node { id type } } } } }`;
+            const [parentData, pAzRaw] = await Promise.all([
                 gqlPost(gqlQ),
-                batchGetJson(urls),
+                fetchJsonGet(ANIZIP_URL + parentId),
             ]);
             const parentMedia = parentData && parentData.Media;
-            const pAz = parseAniZip(batch[0]);
-            const pArt = batch[1];
+            const pAz = parseAniZip(pAzRaw);
+            const pArt = (!isPngLogo(pAz.logoUrl) || !pAz.fanartUrl)
+                ? await fetchJsonGet(buildArtApiUrl(parentMedia || { id: parentId }, pAzRaw))
+                : null;
 
-            if (!logoUrl) {
-                logoUrl = pAz.logoUrl || (pArt && (pArt.logo || pArt.clearart)) || null;
+            const pSiteLogo = pArt && (pArt.logo || pArt.clearart);
+            if (!isPngLogo(logoUrl)) {
+                if (isPngLogo(pSiteLogo)) logoUrl = pSiteLogo;
+                else if (isPngLogo(pAz.logoUrl)) logoUrl = pAz.logoUrl;
+                else if (!logoUrl) logoUrl = pSiteLogo || pAz.logoUrl || null;
             }
             if (!bannerUrl) {
-                bannerUrl = pAz.fanartUrl || (pArt && pArt.background) || (parentMedia && parentMedia.bannerImage) || pAz.bannerUrl || null;
+                bannerUrl = (pArt && pArt.background) || pAz.fanartUrl || (parentMedia && parentMedia.bannerImage) || pAz.bannerUrl || null;
             }
             if (!parentMedia) break;
             currentMedia = parentMedia;
@@ -354,7 +382,8 @@
 
         for (let i = 0; i < uniqueMedia.length; i++) {
             const m = uniqueMedia[i];
-            const az = parseAniZip(azResults[i]);
+            const azRaw = azResults[i];
+            const az = parseAniZip(azRaw);
             let logoUrl = az.logoUrl;
             let bannerUrl = az.fanartUrl || m.bannerImage || az.bannerUrl || null;
             artCache[m.id] = {
@@ -363,11 +392,14 @@
                 posterUrl: pickPoster(m, az),
             };
 
-            if (!logoUrl || !bannerUrl) {
-                const artApiUrl = MANIFEST_BASE + '/api/art?anilistId=' + m.id + '&title=' + encodeURIComponent(pickTitle(m));
+            const needsPngLogo = !logoUrl || logoUrl.toLowerCase().indexOf('.png') === -1;
+            const needsArtBanner = !az.fanartUrl;
+            if (needsPngLogo || needsArtBanner) {
+                const artApiUrl = buildArtApiUrl(m, azRaw);
                 secondaryPlan.push({ id: m.id, kind: 'siteArt', idx: secondaryUrls.length });
                 secondaryUrls.push(artApiUrl);
-
+            }
+            if (!logoUrl || !bannerUrl) {
                 const prequelId = extractPrequelId(m);
                 if (prequelId) {
                     secondaryPlan.push({ id: m.id, kind: 'prequelAz', idx: secondaryUrls.length });
@@ -376,7 +408,7 @@
             }
         }
 
-        // Batch 2: AniSakura art API & prequel ani.zip fallback for any remaining missing logos
+        // Batch 2: AniSakura art API (Fanart.tv HD PNGs & 1080p backgrounds) & prequel fallback
         if (secondaryUrls.length > 0) {
             const secResults = await batchGetJson(secondaryUrls);
             for (let k = 0; k < secondaryPlan.length; k++) {
@@ -386,8 +418,11 @@
                 if (!raw || !slot) continue;
 
                 if (entry.kind === 'siteArt') {
-                    if (!slot.logoUrl) slot.logoUrl = raw.logo || raw.clearart || null;
-                    if (!slot.bannerUrl && raw.background) slot.bannerUrl = raw.background;
+                    const artLogo = raw.logo || raw.clearart || null;
+                    if (artLogo && (!slot.logoUrl || (artLogo.toLowerCase().indexOf('.png') !== -1 && slot.logoUrl.toLowerCase().indexOf('.png') === -1))) {
+                        slot.logoUrl = artLogo;
+                    }
+                    if (raw.background) slot.bannerUrl = raw.background;
                 } else if (entry.kind === 'prequelAz') {
                     const pAz = parseAniZip(raw);
                     if (!slot.logoUrl && pAz.logoUrl) slot.logoUrl = pAz.logoUrl;
@@ -553,21 +588,20 @@
                 }
             `;
 
-            const [data, initialMetaBatch] = await Promise.all([
+            const [data, initialAz] = await Promise.all([
                 gqlPost(gql),
-                batchGetJson([
-                    ANIZIP_URL + mediaId,
-                    MANIFEST_BASE + '/api/art?anilistId=' + mediaId,
-                ]),
+                fetchJsonGet(ANIZIP_URL + mediaId),
             ]);
 
             const media = data && data.Media;
             if (!media) throw new Error('Anime not found on AniList: ' + mediaId);
 
+            const initialSiteArt = await fetchJsonGet(buildArtApiUrl(media, initialAz));
+
             const resolvedArt = await resolveArtworkWithPrequelWalk(
                 media,
-                initialMetaBatch[0],
-                initialMetaBatch[1],
+                initialAz,
+                initialSiteArt,
                 3
             );
 
